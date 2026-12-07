@@ -296,7 +296,6 @@ class Client(object):
                     await asyncio.wait_for(
                         self._reconnection_task_future,
                         self.options["reconnect_time_wait"],
-                        loop=self._loop,
                     )
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
@@ -397,7 +396,7 @@ class Client(object):
                 # Wait until no more messages are left,
                 # then cancel the subscription task.
                 while len(sub.pending_queue) > 0:
-                    await asyncio.sleep(0.1, loop=nc._loop)
+                    await asyncio.sleep(0.1)
 
                 # Subscription is done and won't be receiving further
                 # messages so can throw it away now.
@@ -634,7 +633,7 @@ class Client(object):
 
         # Wait for the response or give up on timeout.
         try:
-            msg = await asyncio.wait_for(future, timeout, loop=self._loop)
+            msg = await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError:
             raise ErrTimeout
         finally:
@@ -666,7 +665,7 @@ class Client(object):
         await self.publish_request(subject, inbox, payload)
 
         try:
-            msg = await asyncio.wait_for(future, timeout, loop=self._loop)
+            msg = await asyncio.wait_for(future, timeout)
             return msg
         except asyncio.TimeoutError:
             future.cancel()
@@ -708,7 +707,7 @@ class Client(object):
         future = asyncio.Future(loop=self._loop)
         try:
             await self._send_ping(future)
-            await asyncio.wait_for(future, timeout, loop=self._loop)
+            await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError:
             future.cancel()
             raise ErrTimeout
@@ -795,7 +794,7 @@ class Client(object):
                 return
 
         except asyncio.CancelledError:
-            pass
+            raise
 
     def _setup_server_pool(self, connect_url):
         if type(connect_url) is str:
@@ -995,7 +994,7 @@ class Client(object):
                 self._err = e
                 await self.close()
                 break
-            except (OSError, NatsError, ErrTimeout) as e:
+            except (OSError, NatsError, asyncio.TimeoutError) as e:
                 self._err = e
                 if self._error_cb is not None:
                     await self._error_cb(e)
@@ -1208,7 +1207,6 @@ class Client(object):
 
             self._io_reader, self._io_writer = \
                 await asyncio.open_connection(
-                    loop=self._loop,
                     limit=DEFAULT_BUFFER_SIZE,
                     sock=sock,
                     ssl=ssl_context,
@@ -1224,8 +1222,8 @@ class Client(object):
         self._io_writer.write(PING_PROTO)
         await self._io_writer.drain()
 
-        # FIXME: Add readline timeout
-        next_op = await self._io_reader.readline()
+        next_op = await asyncio.wait_for(
+            self._io_reader.readline(), self.options["connect_timeout"])
         if self.options["verbose"] and OK_OP in next_op:
             next_op = await self._io_reader.readline()
 
@@ -1283,8 +1281,7 @@ class Client(object):
 
     async     def _ping_interval(self):
         while True:
-            await asyncio.sleep(self.options["ping_interval"],
-                                     loop=self._loop)
+            await asyncio.sleep(self.options["ping_interval"])
             if not self.is_connected:
                 continue
             try:
