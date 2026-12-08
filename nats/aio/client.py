@@ -63,6 +63,27 @@ MAX_CONTROL_LINE_SIZE = 1024
 DEFAULT_SUB_PENDING_MSGS_LIMIT  = 65536
 DEFAULT_SUB_PENDING_BYTES_LIMIT = 65536 * 1024
 
+def _abort_connection(streams):
+    """
+    Closes the (reader, writer) result of asyncio.open_connection()
+    that nobody uses.
+    """
+    streams[1].transport.abort()
+
+def _abandon(task, discard=None):
+    """
+    Cancels a task that nobody waits for. Takes its result, so that
+    the event loop does not report it, and gives it to `discard`.
+    """
+    def _done(task):
+        if task.cancelled():
+            return
+        if task.exception() is None and discard is not None:
+            discard(task.result())
+
+    task.cancel()
+    task.add_done_callback(_done)
+
 class Subscription(object):
     def __init__(self, subject='', queue='', future=None, max_msgs=0,
                  is_async=False, cb=None, coro=None):
@@ -235,20 +256,28 @@ class Client(object):
         if self.options["dont_randomize"] is False:
             shuffle(self._server_pool)
 
+        # A close() during the connect sets CLOSED and stops the connect.
+        self._status = Client.DISCONNECTED
+
         while True:
             try:
                 await self._select_next_server()
                 await self._process_connect_init()
+                self._connection_ready()
                 self._current_server.reconnects = 0
                 break
             except ErrNoServers as e:
-                if self.options["max_reconnect_attempts"] < 0:
-                    # Never stop reconnecting
-                    continue
+                # The server pool is empty: a new attempt cannot connect.
                 self._err = e
                 raise e
-            except (OSError, NatsError, asyncio.TimeoutError) as e:
+            except (OSError, NatsError, asyncio.TimeoutError, ValueError) as e:
+                # Release the connection of the failed attempt.
+                self._release_failed_attempt()
+                if self.is_closed:
+                    # close() was called during the attempt.
+                    raise ErrConnectionClosed
                 self._err = e
+                self._status = Client.DISCONNECTED
                 if self._error_cb is not None:
                     await self._error_cb(e)
 
@@ -256,9 +285,16 @@ class Client(object):
                 if not self.options["allow_reconnect"]:
                     raise e
 
-                await self._close(Client.DISCONNECTED, False)
                 self._current_server.last_attempt = time.monotonic()
                 self._current_server.reconnects += 1
+            except BaseException:
+                # A cancellation (for example a caller that sets a time
+                # limit for the connect) or an error that is not expected
+                # here: do not leave the connection of the attempt open.
+                self._release_failed_attempt()
+                if not self.is_closed:
+                    self._status = Client.DISCONNECTED
+                raise
 
     async     def close(self):
         """
@@ -275,52 +311,75 @@ class Client(object):
         self._status = Client.CLOSED
 
         # Kick the flusher once again so it breaks
-        # and avoid pending futures.
-        await self._flush_pending()
+        # and avoid pending futures. Do not wait here: with a full
+        # flush queue and no flusher, a wait never ends.
+        self._kick_flusher()
 
-        if self._reading_task is not None and not self._reading_task.cancelled():
-            self._reading_task.cancel()
-
-        if self._ping_interval_task is not None and not self._ping_interval_task.cancelled():
-            self._ping_interval_task.cancel()
-
-        if self._flusher_task is not None and not self._flusher_task.cancelled():
-            self._flusher_task.cancel()
-
-        if self._reconnection_task is not None and not self._reconnection_task.done():
-            self._reconnection_task.cancel()
-
-            # Wait for the reconection task to be done which should be soon.
-            try:
-                if self._reconnection_task_future is not None and not self._reconnection_task_future.cancelled():
-                    await asyncio.wait_for(
-                        self._reconnection_task_future,
-                        self.options["reconnect_time_wait"],
-                    )
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-
-        # Relinquish control to allow background tasks to wrap up.
-        await asyncio.sleep(0)
-
-        if self._current_server is not None:
-            # In case there is any pending data at this point, flush before disconnecting.
-            if self._pending_data_size > 0:
-                self._io_writer.writelines(self._pending[:])
-                self._pending = []
-                self._pending_data_size = 0
-                await self._io_writer.drain()
-
-        # Cleanup subscriptions since not reconnecting so no need
-        # to replay the subscriptions anymore.
-        for i, sub in self._subs.items():
-            # FIXME: Should we clear the pending queue here?
-            for task in sub.pending_queue:
+        # This close can run in one of the tasks below (for example in
+        # the read task when reconnecting is disallowed, or in a message
+        # callback). Do not cancel that task: the cancellation would
+        # stop this close before the callbacks.
+        current = asyncio.current_task()
+        reconnection = self._reconnection_task
+        for task in (self._reading_task, self._ping_interval_task,
+                     self._flusher_task, reconnection):
+            if task is not None and task is not current and not task.done():
                 task.cancel()
-        self._subs.clear()
 
-        if self._io_writer is not None:
-            self._io_writer.close()
+        closed = False
+        try:
+            if reconnection is not None and reconnection is not current \
+                    and not reconnection.done():
+                # Wait for the reconection task to be done which should be soon.
+                await asyncio.wait(
+                    {reconnection}, timeout=self.options["reconnect_time_wait"])
+
+            # Relinquish control to allow background tasks to wrap up.
+            await asyncio.sleep(0)
+
+            writer = self._io_writer
+            if writer is not None:
+                # In case there is any pending data at this point, flush before disconnecting.
+                if not writer.is_closing() and self._pending_data_size > 0:
+                    writer.writelines(self._pending[:])
+                    self._pending = []
+                    self._pending_data_size = 0
+                # close() of the writer sends the buffered data and then
+                # releases the socket. A stalled connection must not hold
+                # this close: after the time limit the socket is aborted
+                # below.
+                writer.close()
+                await self._wait_for(
+                    writer.wait_closed(), self.options["connect_timeout"])
+                closed = True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The connection is lost or stalled: the pending data cannot
+            # be sent. Continue, so that the close completes.
+            pass
+        finally:
+            # This cleanup must also run when the close is cancelled:
+            # a second close() returns at once and does not do it.
+
+            # Cleanup subscriptions since not reconnecting so no need
+            # to replay the subscriptions anymore.
+            for i, sub in self._subs.items():
+                # FIXME: Should we clear the pending queue here?
+                for task in (sub.pending_queue or ()):
+                    if task is not current:
+                        task.cancel()
+            self._subs.clear()
+
+            if self._io_writer is not None and not closed:
+                # close() of the writer keeps the socket while unsent
+                # data stays in the buffer of a stalled connection.
+                self._io_writer.transport.abort()
+
+            # Release the callers that wait for space in the flush queue:
+            # no flusher takes the items after the close.
+            while not self._flush_queue.empty():
+                self._flush_queue.get_nowait()
 
         if do_cbs:
             if self._disconnected_cb is not None:
@@ -542,10 +601,19 @@ class Client(object):
 
         self._remove_sub(ssid, max_msgs)
 
-        # We will send these for all subs when we reconnect anyway,
-        # so that we can suppress here.
-        if not self.is_reconnecting:
+        if self.is_connected:
             await self.auto_unsubscribe(ssid, max_msgs)
+        else:
+            # Not connected: keep the UNSUB in the pending buffer, in the
+            # order of the calls. The flusher sends it after the
+            # reconnection: behind the SUB of a subscribe() in the same
+            # outage and before a later PUB. The server ignores an UNSUB
+            # for a subscription that it does not have. Do not wait here:
+            # no flusher runs.
+            unsub_cmd = self._unsub_cmd(ssid, max_msgs)
+            self._pending.append(unsub_cmd)
+            self._pending_data_size += len(unsub_cmd)
+            self._kick_flusher()
 
     def _remove_sub(self, ssid, max_msgs=0):
         sub = None
@@ -561,7 +629,7 @@ class Client(object):
         if max_msgs == 0 or sub.received >= max_msgs:
             self._subs.pop(ssid, None)
 
-        for task in sub.pending_queue:
+        for task in (sub.pending_queue or ()):
             task.cancel()
 
     async     def _subscribe(self, sub, ssid):
@@ -681,12 +749,15 @@ class Client(object):
             raise ErrConnectionDraining
         await self._unsubscribe(sid, limit)
 
-    async     def _unsubscribe(self, sid, limit=1):
+    def _unsub_cmd(self, sid, limit):
         b_limit = b''
         if limit > 0:
             b_limit = ("%d" % limit).encode()
         b_sid = ("%d" % sid).encode()
-        unsub_cmd = b''.join([UNSUB_OP, _SPC_, b_sid, _SPC_, b_limit, _CRLF_])
+        return b''.join([UNSUB_OP, _SPC_, b_sid, _SPC_, b_limit, _CRLF_])
+
+    async     def _unsubscribe(self, sid, limit=1):
+        unsub_cmd = self._unsub_cmd(sid, limit)
         await self._send_command(unsub_cmd)
         await self._flush_pending()
 
@@ -786,15 +857,57 @@ class Client(object):
             await self._flush_pending()
 
     async     def _flush_pending(self):
+        # connect() on a closed client makes a new queue.
+        queue = self._flush_queue
         try:
             # kick the flusher!
-            await self._flush_queue.put(None)
+            await queue.put(None)
+
+            if self.is_closed or self._flush_queue is not queue:
+                # No flusher takes this item after the close. Remove it,
+                # so that the next caller that waits for space continues.
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                return
 
             if not self.is_connected:
                 return
 
         except asyncio.CancelledError:
             raise
+
+    def _kick_flusher(self):
+        """
+        Wakes up the flusher and does not wait. A full flush queue
+        already holds a wakeup. For the callers that must not block:
+        the close, and the PING and PONG that keep the connection alive.
+        """
+        try:
+            self._flush_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+
+    async     def _wait_for(self, coro, timeout, discard=None):
+        """
+        asyncio.wait_for() for the connection attempts and the close.
+        On CPython before 3.12, wait_for() returns the result of a call
+        that completes at the time of a cancellation, and the
+        cancellation is lost. Then a close() does not stop a connection
+        attempt. Here a cancellation is always raised. `discard` gets
+        the result of a call that nobody uses then.
+        """
+        task = self._loop.create_task(coro)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            _abandon(task, discard)
+            raise
+        if not done:
+            _abandon(task, discard)
+            raise asyncio.TimeoutError()
+        return task.result()
 
     def _setup_server_pool(self, connect_url):
         if type(connect_url) is str:
@@ -839,6 +952,10 @@ class Client(object):
         """
 
         while True:
+            if self.is_closed:
+                # close() was called: stop the attempt.
+                raise ErrConnectionClosed
+
             if len(self._server_pool) == 0:
                 self._current_server = None
                 raise ErrNoServers
@@ -856,12 +973,18 @@ class Client(object):
             if s.last_attempt is not None and now < s.last_attempt + self.options["reconnect_time_wait"]:
                 # Backoff connecting to server if we attempted recently.
                 await asyncio.sleep(self.options["reconnect_time_wait"])
+                if self.is_closed:
+                    # close() was called in the wait: do not dial.
+                    raise ErrConnectionClosed
             try:
                 s.last_attempt = time.monotonic()
-                r, w = await asyncio.open_connection(
-                    s.uri.hostname,
-                    s.uri.port,
-                    limit=DEFAULT_BUFFER_SIZE)
+                r, w = await self._wait_for(
+                    asyncio.open_connection(
+                        s.uri.hostname,
+                        s.uri.port,
+                        limit=DEFAULT_BUFFER_SIZE),
+                    self.options["connect_timeout"],
+                    discard=_abort_connection)
                 self._current_server = s
 
                 # We keep a reference to the initial transport we used when
@@ -874,10 +997,16 @@ class Client(object):
                 self._bare_io_reader = self._io_reader = r
                 self._bare_io_writer = self._io_writer = w
                 break
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 s.last_attempt = time.monotonic()
                 s.reconnects += 1
 
+                if self.is_closed:
+                    # close() was called in the dial: no error callback
+                    # after the close.
+                    raise ErrConnectionClosed
                 self._err = e
                 if self._error_cb is not None:
                     await self._error_cb(e)
@@ -942,7 +1071,10 @@ class Client(object):
             self._flusher_task.cancel()
 
         if self._io_writer is not None:
-            self._io_writer.close()
+            # The connection is lost or stale. abort() releases the socket
+            # at once; close() keeps it while unsent data stays in the
+            # buffer of a stalled connection.
+            self._io_writer.transport.abort()
 
         self._err = None
         if self._disconnected_cb is not None:
@@ -956,56 +1088,118 @@ class Client(object):
 
         # Create a future that the client can use to control waiting
         # on the reconnection attempts.
-        self._reconnection_task_future = asyncio.Future(loop=self._loop)
-        while True:
-            try:
-                # Try to establish a TCP connection to a server in
-                # the cluster then send CONNECT command to it.
-                await self._select_next_server()
-                await self._process_connect_init()
+        future = asyncio.Future(loop=self._loop)
+        self._reconnection_task_future = future
+        connected = False
+        try:
+            while True:
+                try:
+                    # Try to establish a TCP connection to a server in
+                    # the cluster then send CONNECT command to it.
+                    await self._select_next_server()
+                    await self._process_connect_init()
 
-                # Consider a reconnect to be done once CONNECT was
-                # processed by the server successfully.
-                self.stats["reconnects"] += 1
+                    self._current_server.did_connect = True
 
-                # Reset reconnect attempts for this server
-                # since have successfully connected.
-                self._current_server.did_connect = True
-                self._current_server.reconnects = 0
+                    # Replay all the subscriptions in case there were
+                    # some, and wait for the answer of the server.
+                    await self._replay_subscriptions()
 
-                # Replay all the subscriptions in case there were some.
-                for ssid, sub in self._subs.items():
-                    sub_cmd = b''.join([SUB_OP, _SPC_, sub.subject.encode(
-                    ), _SPC_, sub.queue.encode(), _SPC_, ("%d" % ssid).encode(), _CRLF_])
-                    self._io_writer.write(sub_cmd)
-                await self._io_writer.drain()
+                    # Only now the client is connected for its callers.
+                    # No other task can stop the attempt before this
+                    # point, thus each failed attempt is counted below.
+                    self._connection_ready()
+                    self.stats["reconnects"] += 1
+                    self._current_server.reconnects = 0
 
-                # Flush pending data before continuing in connected status.
-                # FIXME: Could use future here and wait for an error result
-                # to bail earlier in case there are errors in the connection.
-                await self._flush_pending()
-                self._status = Client.CONNECTED
-                await self.flush()
-                if self._reconnected_cb is not None:
-                    await self._reconnected_cb()
+                    # Send the data that the callers buffered meanwhile.
+                    self._kick_flusher()
+                    connected = True
+                    break
+                except ErrNoServers as e:
+                    self._err = e
+                    await self.close()
+                    break
+                except asyncio.CancelledError:
+                    # close() cancels this task.
+                    self._release_failed_attempt()
+                    break
+                except Exception as e:
+                    # Also for an error that is not expected here: a failed
+                    # attempt must not end the reconnection, or the client
+                    # stays not connected and not closed.
+                    # Release what the failed attempt opened. Without this,
+                    # each failed attempt leaves a socket open.
+                    self._release_failed_attempt()
+                    if self.is_closed:
+                        # close() was called during the attempt.
+                        break
+                    self._err = e
+                    self._status = Client.RECONNECTING
+                    if self._current_server is not None:
+                        self._current_server.last_attempt = time.monotonic()
+                        self._current_server.reconnects += 1
+                    if self._error_cb is not None:
+                        await self._error_cb(e)
+        finally:
+            # Also when a callback above is cancelled: close() must
+            # not wait for a task that is already done.
+            if not future.done():
+                future.set_result(True)
+            if self._reconnection_task_future is future:
                 self._reconnection_task_future = None
-                break
-            except ErrNoServers as e:
-                self._err = e
-                await self.close()
-                break
-            except (OSError, NatsError, asyncio.TimeoutError) as e:
-                self._err = e
-                if self._error_cb is not None:
-                    await self._error_cb(e)
-                self._status = Client.RECONNECTING
-                self._current_server.last_attempt = time.monotonic()
-                self._current_server.reconnects += 1
-            except asyncio.CancelledError:
-                break
 
-        if self._reconnection_task_future is not None and not self._reconnection_task_future.cancelled():
-            self._reconnection_task_future.set_result(True)
+        if connected and self._reconnected_cb is not None:
+            await self._reconnected_cb()
+
+    async     def _replay_subscriptions(self):
+        """
+        Sends the subscriptions again and waits until the server answers
+        a PING. No background task runs at this time: this task reads
+        the stream, and the client is not yet connected for its callers.
+        """
+        # In this state a -ERR of the server closes the client with the
+        # callbacks, and _process_op_err() does not start a second
+        # reconnection.
+        self._status = Client.RECONNECTING
+
+        for ssid, sub in list(self._subs.items()):
+            sub_cmd = b''.join([SUB_OP, _SPC_, sub.subject.encode(
+            ), _SPC_, sub.queue.encode(), _SPC_, ("%d" % ssid).encode(), _CRLF_])
+            self._io_writer.write(sub_cmd)
+
+        future = asyncio.Future(loop=self._loop)
+        self._pongs.append(future)
+        self._io_writer.write(PING_PROTO)
+        # A subscribe() or an unsubscribe() in this wait keeps its SUB or
+        # UNSUB in the pending buffer. The flusher sends them, in the
+        # order of the calls, when the client is connected.
+        await self._wait_for(
+            self._read_until(future), self.options["connect_timeout"])
+
+    async     def _read_until(self, future):
+        """
+        Reads and parses the stream in the task of the caller until the
+        server answers the PING of `future`.
+        """
+        await self._io_writer.drain()
+        while not future.done():
+            b = await self._io_reader.read(DEFAULT_BUFFER_SIZE)
+            if not b:
+                raise NatsError(
+                    "nats: connection closed in the replay of the subscriptions")
+            await self._ps.parse(b)
+
+    def _release_failed_attempt(self):
+        current = asyncio.current_task()
+        for task in (self._reading_task, self._ping_interval_task,
+                     self._flusher_task):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        for writer in (self._io_writer, self._bare_io_writer):
+            if writer is not None:
+                # abort() releases the socket at once, also with unsent data.
+                writer.transport.abort()
 
     def _connect_command(self):
         '''
@@ -1048,8 +1242,11 @@ class Client(object):
         """
         Process PING sent by server.
         """
-        await self._send_command(PONG)
-        await self._flush_pending()
+        # Do not wait here: this runs in the read loop, and a wait on
+        # a full flush queue stops all reads.
+        self._pending.append(PONG)
+        self._pending_data_size += len(PONG)
+        self._kick_flusher()
 
     async     def _process_pong(self):
         """
@@ -1057,9 +1254,13 @@ class Client(object):
         """
         if len(self._pongs) > 0:
             future = self._pongs.pop(0)
-            future.set_result(True)
+            # The future of a flush() that timed out is cancelled.
+            if not future.done():
+                future.set_result(True)
             self._pongs_received += 1
-            self._pings_outstanding -= 1
+            # A PONG shows that the connection is alive. flush() also
+            # sends a PING, thus a count for each PONG is not exact.
+            self._pings_outstanding = 0
 
     async     def _execute_sub(self, sub, payload_size, msg):
         sub.pending_size -= payload_size
@@ -1168,10 +1369,17 @@ class Client(object):
         with authentication.  It is also responsible of setting up the
         reading and ping interval tasks from the client.
         """
+        if self.is_closed:
+            # close() was called: do not connect again.
+            raise ErrConnectionClosed
         self._status = Client.CONNECTING
 
-        connection_completed = self._io_reader.readline()
-        info_line = await asyncio.wait_for(connection_completed, self.options["connect_timeout"])
+        # Each connection is a new stream: no parser state of the
+        # connection before it can stay.
+        self._ps.reset()
+
+        info_line = await self._wait_for(
+            self._io_reader.readline(), self.options["connect_timeout"])
         if INFO_OP not in info_line:
             raise NatsError("nats: empty response from server when expecting INFO message")
 
@@ -1213,46 +1421,70 @@ class Client(object):
                     server_hostname=self._current_server.uri.hostname,
                 )
 
-        # Refresh state of parser upon reconnect.
-        if self.is_reconnecting:
-            self._ps.reset()
-
         connect_cmd = self._connect_command()
         self._io_writer.write(connect_cmd)
         self._io_writer.write(PING_PROTO)
-        await self._io_writer.drain()
+        await self._wait_for(
+            self._read_handshake_reply(), self.options["connect_timeout"])
 
-        next_op = await asyncio.wait_for(
-            self._io_reader.readline(), self.options["connect_timeout"])
-        if self.options["verbose"] and OK_OP in next_op:
-            next_op = await self._io_reader.readline()
-
-        if ERR_OP in next_op:
-            err_line = next_op.decode()
-            _, err_msg = err_line.split(" ", 1)
-            # FIXME: Maybe handling could be more special here,
-            # checking for ErrAuthorization for example.
-            # await self._process_err(err_msg)
-            raise NatsError("nats: " + err_msg.rstrip('\r\n'))
-
-        if PONG_PROTO in next_op:
-            self._status = Client.CONNECTED
-
-        self._reading_task = self._loop.create_task(self._read_loop())
+        # The server answered with a PONG: the connection is usable.
+        # The caller sets CONNECTED with _connection_ready().
         self._pongs = []
         self._pings_outstanding = 0
+
+    def _connection_ready(self):
+        """
+        Sets the client to CONNECTED and starts the read, ping and
+        flusher tasks. The callers do this when the server answered:
+        after the handshake of the first connect, and after the replay
+        of the subscriptions of a reconnect.
+        """
+        if self.is_closed:
+            # close() was called during the attempt.
+            raise ErrConnectionClosed
+        self._status = Client.CONNECTED
+
+        self._reading_task = self._loop.create_task(self._read_loop())
         self._ping_interval_task = self._loop.create_task(
             self._ping_interval())
 
         # Task for kicking the flusher queue
         self._flusher_task = self._loop.create_task(self._flusher())
 
+    async     def _read_handshake_reply(self):
+        """
+        Sends the CONNECT and PING of the handshake and reads up to the
+        PONG that ends it. The server can send +OK (verbose mode), an
+        INFO update or a PING before the PONG.
+        """
+        await self._io_writer.drain()
+        while True:
+            line = await self._io_reader.readline()
+            if not line:
+                raise NatsError("nats: connection closed in the handshake")
+            if PONG_RE.match(line):
+                return
+            if line.startswith(ERR_OP):
+                # FIXME: Maybe handling could be more special here,
+                # checking for ErrAuthorization for example.
+                err_msg = line[len(ERR_OP):].decode(errors="replace")
+                raise NatsError("nats: " + err_msg.strip())
+            if PING_RE.match(line):
+                self._io_writer.write(PONG_PROTO)
+            elif line.startswith(INFO_OP + _SPC_):
+                try:
+                    self._process_info(
+                        json.loads(line[len(INFO_OP):].decode()))
+                except (ValueError, TypeError):
+                    pass
+
     async     def _send_ping(self, future=None):
         if future is None:
             future = asyncio.Future(loop=self._loop)
         self._pongs.append(future)
         self._io_writer.write(PING_PROTO)
-        await self._flush_pending()
+        # Do not wait here: a PING must go out also with a full flush queue.
+        self._kick_flusher()
 
     async     def _flusher(self):
         """
